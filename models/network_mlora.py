@@ -1,0 +1,222 @@
+"""LoDA-style ViT and cosine-classifier wrapper for mLoRA."""
+
+import copy
+
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+from timm.models.layers.weight_init import trunc_normal_
+
+from models.vit import (
+    VisionTransformer,
+    PatchEmbed,
+    resolve_pretrained_cfg,
+    build_model_with_cfg,
+    checkpoint_filter_fn,
+)
+from models.decomposed_mlora import Attention_LoRA
+
+
+class ViT(VisionTransformer):
+    def __init__(
+        self,
+        img_size=224,
+        patch_size=16,
+        in_chans=3,
+        num_classes=1000,
+        global_pool='token',
+        embed_dim=768,
+        depth=12,
+        num_heads=12,
+        mlp_ratio=4.0,
+        qkv_bias=True,
+        representation_size=None,
+        drop_rate=0.0,
+        attn_drop_rate=0.0,
+        drop_path_rate=0.0,
+        weight_init='',
+        init_values=None,
+        embed_layer=PatchEmbed,
+        norm_layer=None,
+        act_layer=None,
+        attn_fn=Attention_LoRA,
+        n_tasks=10,
+        rank=64,
+    ):
+        super().__init__(
+            img_size=img_size,
+            patch_size=patch_size,
+            in_chans=in_chans,
+            num_classes=num_classes,
+            global_pool=global_pool,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            mlp_ratio=mlp_ratio,
+            qkv_bias=qkv_bias,
+            representation_size=representation_size,
+            drop_rate=drop_rate,
+            attn_drop_rate=attn_drop_rate,
+            drop_path_rate=drop_path_rate,
+            weight_init=weight_init,
+            init_values=init_values,
+            embed_layer=embed_layer,
+            norm_layer=norm_layer,
+            act_layer=act_layer,
+            attn_fn=attn_fn,
+            n_tasks=n_tasks,
+            rank=rank,
+        )
+
+    def forward(self, x, task_id, register_blk=-1, get_feat=False, get_cur_feat=False):
+        x = self.patch_embed(x)
+        x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
+
+        x = x + self.pos_embed[:, : x.size(1), :]
+        x = self.pos_drop(x)
+
+        for i, blk in enumerate(self.blocks):
+            x = blk(x, task_id, register_blk == i, get_feat=get_feat, get_cur_feat=get_cur_feat)
+
+        x = self.norm(x)
+
+        return x
+
+
+def _create_vision_transformer(variant, pretrained=False, **kwargs):
+    if kwargs.get('features_only', None):
+        raise RuntimeError('features_only not implemented for Vision Transformer models.')
+
+    # NOTE this extra code to support handling of repr size for in21k pretrained models
+    # pretrained_cfg = resolve_pretrained_cfg(variant, kwargs=kwargs)
+    pretrained_cfg = resolve_pretrained_cfg(variant)
+    default_num_classes = pretrained_cfg['num_classes']
+    num_classes = kwargs.get('num_classes', default_num_classes)
+    repr_size = kwargs.pop('representation_size', None)
+    if repr_size is not None and num_classes != default_num_classes:
+        repr_size = None
+
+    model = build_model_with_cfg(
+        ViT,
+        variant,
+        pretrained,
+        pretrained_cfg=pretrained_cfg,
+        representation_size=repr_size,
+        pretrained_filter_fn=checkpoint_filter_fn,
+        pretrained_custom_load='npz' in pretrained_cfg['url'],
+        **kwargs
+    )
+    return model
+
+
+class MANet(nn.Module):
+    """One shared encoder and the same per-task cosine heads as LoDA."""
+
+    def __init__(self, args):
+        super(MANet, self).__init__()
+
+        model_kwargs = dict(
+            patch_size=16,
+            embed_dim=768,
+            depth=12,
+            num_heads=12,
+            n_tasks=args["total_sessions"],
+            rank=args["rank"],
+        )
+        self.image_encoder = _create_vision_transformer(
+            'vit_base_patch16_224_in21k', pretrained=True, **model_kwargs
+        )
+
+        self.class_num = args["init_cls"]
+        self.dim = args["embd_dim"]
+        self.classifier_pool = nn.ModuleList(
+            [
+                nn.Linear(args["embd_dim"], self.class_num, bias=False)
+                for i in range(args["total_sessions"])
+            ]
+        )
+
+        for m in self.classifier_pool.modules():
+            if isinstance(m, nn.Linear):
+                trunc_normal_(m.weight, std=0.02)
+
+        self.numtask = 0
+        self.use_RP = False
+        self.W_rand = None
+        self.weight = None
+
+    @property
+    def feature_dim(self):
+        return self.image_encoder.out_dim
+
+    def extract_vector(self, image, task_id=None):
+        if task_id is None:
+            task_id = self.numtask - 1
+
+        image_features = self.image_encoder(image, task_id)
+        image_features = image_features[:, 0, :]
+        return image_features
+
+    @staticmethod
+    def _cosine_logits(features, head, with_grad=True):
+        weights = F.normalize(head.weight, p=2, dim=1)
+        if not with_grad:
+            weights = weights.detach()
+        return F.linear(F.normalize(features, p=2, dim=1), weights)
+
+    def forward(self, image, get_feat=False, get_cur_feat=False, fc_only=False):
+        use_cosine_head = (
+            not self.use_RP or self.classifier_pool[self.numtask - 1].weight.requires_grad
+        )
+        if use_cosine_head and fc_only:
+            return torch.cat(
+                [self._cosine_logits(image, head) for head in self.classifier_pool[: self.numtask]],
+                dim=1,
+            )
+
+        image_features = self.image_encoder(
+            image, task_id=self.numtask - 1, get_feat=get_feat, get_cur_feat=get_cur_feat
+        )
+        class_tokens = image_features[:, 0, :]
+        class_tokens = class_tokens.view(class_tokens.size(0), -1)
+        if use_cosine_head:
+            logits = self._cosine_logits(class_tokens, self.classifier_pool[self.numtask - 1])
+        else:
+            projected = (
+                F.relu(class_tokens @ self.W_rand) if self.W_rand is not None else class_tokens
+            )
+            assert self.weight is not None
+            logits = F.linear(projected, self.weight)
+        return {
+            'logits': logits,
+            'features': class_tokens,
+            'patch_tokens': image_features[:, 1:, :],
+        }
+
+    def get_logits_per_task(self, image_features, with_grad: bool = True):
+        logits = [
+            self._cosine_logits(image_features, head, with_grad=with_grad)
+            for head in self.classifier_pool[: self.numtask]
+        ]
+        return torch.stack(logits).permute(1, 0, 2)
+
+    def interface(self, image, task_id=None):
+        features = self.extract_vector(image, task_id)
+        features = features.view(features.size(0), -1)
+        return torch.cat(
+            [self._cosine_logits(features, head) for head in self.classifier_pool[: self.numtask]],
+            dim=1,
+        )
+
+    def update_fc(self, nb_classes):
+        self.numtask += 1
+
+    def copy(self):
+        return copy.deepcopy(self)
+
+    def freeze(self):
+        for param in self.parameters():
+            param.requires_grad = False
+        self.eval()
+
+        return self
